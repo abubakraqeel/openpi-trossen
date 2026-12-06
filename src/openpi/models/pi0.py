@@ -213,6 +213,34 @@ class Pi0(_model.BaseModel):
 
         return jnp.mean(jnp.square(v_t - u_t), axis=-1)
 
+    # Ported from openpi-RLT (commit c1e40ac), Pi0.extract_prefix_embeddings.
+    @at.typecheck
+    def extract_prefix_embeddings(
+        self,
+        rng: at.KeyArrayLike,
+        observation: _model.Observation,
+        *,
+        train: bool = False,
+        image_only: bool = False,
+    ) -> tuple[at.Float[at.Array, "b s emb"], at.Bool[at.Array, "b s"]]:
+        """Final-layer prefix embeddings (and their mask) as input to the RL-token encoder."""
+        observation = _model.preprocess_observation(rng if train else None, observation, train=train)
+        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+
+        # Image tokens come first, language tokens follow.
+        num_language_tokens = observation.tokenized_prompt.shape[1] if observation.tokenized_prompt is not None else 0
+        num_image_tokens = prefix_tokens.shape[1] - num_language_tokens
+
+        prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
+        positions = jnp.cumsum(prefix_mask, axis=1) - 1
+        (prefix_out, _), _ = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
+
+        if image_only:
+            prefix_out = prefix_out[:, :num_image_tokens]
+            prefix_mask = prefix_mask[:, :num_image_tokens]
+
+        return prefix_out, prefix_mask
+
     @override
     def sample_actions(
         self,

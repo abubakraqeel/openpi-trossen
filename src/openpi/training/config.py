@@ -516,6 +516,13 @@ class TrainConfig:
     # If true, will enable wandb logging.
     wandb_enabled: bool = True
 
+    # RL token (RLT) Stage 1 settings, read by scripts/train_rlt.py. None for ordinary training configs.
+    rlt_num_tokens: int | None = None
+    rlt_num_layers: int | None = None
+    rlt_embed_dim: int | None = None
+    rlt_input_dim: int | None = None
+    rlt_alpha: float | None = None
+
     # Used to pass metadata to the policy server.
     policy_metadata: dict[str, Any] | None = None
 
@@ -845,6 +852,72 @@ _CONFIGS = [
         save_interval=2500,
         # Keep every saved checkpoint: the checkpoint is chosen on the robot. The default (5000) deletes 2500 and 7500.
         keep_period=2500,
+    ),
+    #
+    # RL token (RLT) Stage 1, trained with scripts/train_rlt.py (ported from openpi-RLT, commit c1e40ac).
+    #
+    # Tiny model and fake data, for CPU smoke tests.
+    TrainConfig(
+        name="debug_rlt",
+        model=pi0_config.Pi0Config(pi05=True, paligemma_variant="dummy", action_expert_variant="dummy"),
+        data=FakeDataConfig(),
+        batch_size=2,
+        num_train_steps=10,
+        overwrite=True,
+        exp_name="debug_rlt",
+        wandb_enabled=False,
+        rlt_num_tokens=1,
+        rlt_num_layers=2,
+        rlt_embed_dim=64,
+        rlt_input_dim=64,
+        rlt_alpha=0.0,
+    ),
+    # EXP-03: pi05_exp03 checkpoint 9999 frozen (alpha = 0); only the RL-token encoder and parallel decoder train.
+    # Same model, data transforms and norm stats as pi05_exp03. The checkpoint path is relative to this
+    # directory; the Alex job symlinks it. Optimiser settings are provisional (rlt-openpi's Stage 1 values).
+    TrainConfig(
+        name="rlt_pi05_exp03",
+        model=pi0_config.Pi0Config(pi05=True),
+        data=LeRobotAlohaDataConfig(
+            use_delta_joint_actions=False,
+            adapt_to_pi=False,
+            repo_id="local/exp3",
+            default_prompt="insert the servo cover into the slot",
+            assets=AssetsConfig(assets_dir="./assets/pi05_exp03"),
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "images": {
+                                "cam_high": "observation.images.cam_high",
+                                "cam_right_wrist": "observation.images.cam_right_wrist",
+                            },
+                            "state": "observation.state",
+                            "actions": "action",
+                        }
+                    )
+                ]
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("./checkpoints/pi05_exp03/exp03_full/9999/params"),
+        num_train_steps=5_000,
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=1e-4,
+            decay_steps=5_000,
+            decay_lr=1e-5,
+        ),
+        # The default EMA would keep a second copy of every parameter, including the frozen VLA.
+        ema_decay=None,
+        wandb_enabled=False,
+        save_interval=1000,
+        keep_period=1000,
+        rlt_num_tokens=1,
+        rlt_num_layers=2,
+        rlt_embed_dim=2048,
+        rlt_input_dim=2048,
+        rlt_alpha=0.0,
     ),
     # This is an example of a short horizon task finetuned from pi05 base model using LoRA.
     TrainConfig(
