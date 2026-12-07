@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 import pickle
@@ -111,7 +112,7 @@ def test_soft_update_changes_target_params() -> None:
 
 
 def test_learner_service_exports_actor_snapshot(tmp_path) -> None:
-    cfg = _config()
+    cfg = dataclasses.replace(_config(), warmup_post_collect_updates=1)
     service_cfg = LearnerServiceConfig(
         sample_batch_size=8,
         checkpoint_dir=str(tmp_path / "ckpts"),
@@ -119,9 +120,11 @@ def test_learner_service_exports_actor_snapshot(tmp_path) -> None:
         push_actor_interval_steps=1,
         checkpoint_interval_steps=100,
     )
-    learner = LearnerService(cfg, service_cfg, FakeReplay(_batch(cfg)))
+    replay = FakeReplay(_batch(cfg))
+    learner = LearnerService(cfg, service_cfg, replay)
     metrics = learner.train_once()
     assert metrics is not None
+    replay._adds_total += 1  # one new transition after warm-up: budget for one more update
     metrics = learner.train_once()
     assert metrics is not None
     snapshot = learner.get_actor_snapshot()
@@ -133,6 +136,30 @@ def test_learner_service_exports_actor_snapshot(tmp_path) -> None:
         history_payload = pickle.load(f)
     assert history_payload["version"] == 1
     assert history_payload["global_step"] == 2
+
+
+def test_learner_service_exports_no_snapshot_before_warmup_is_complete(tmp_path) -> None:
+    cfg = dataclasses.replace(_config(), warmup_min_size=8, warmup_post_collect_updates=2)
+    service_cfg = LearnerServiceConfig(
+        sample_batch_size=8,
+        checkpoint_dir=str(tmp_path / "ckpts"),
+        actor_snapshot_path=str(tmp_path / "actor.pkl"),
+        push_actor_interval_steps=1,
+        checkpoint_interval_steps=100,
+    )
+    replay = FakeReplay(_batch(cfg, batch_size=4))
+    learner = LearnerService(cfg, service_cfg, replay)
+    assert learner.train_once() is None  # replay below warmup_min_size
+    assert not (tmp_path / "actor.pkl").exists()
+
+    replay._batch = _batch(cfg, batch_size=8)
+    replay._adds_total = 8
+    assert learner.train_once() is not None  # 1 of 2 warm-up updates
+    assert not (tmp_path / "actor.pkl").exists()
+    assert learner.train_once() is not None  # warm-up complete: the actor may take over
+    assert (tmp_path / "actor.pkl").exists()
+    status = json.loads((tmp_path / "metrics" / "learner_status.json").read_text())
+    assert status["ready_for_online"]
 
 
 def test_learner_service_stops_when_update_budget_is_consumed(tmp_path) -> None:

@@ -456,6 +456,7 @@ class LearnerService:
         rng = rng if rng is not None else jax.random.PRNGKey(0)
         self._state, self._actor, self._critic = init_train_state(rl_config, rng=rng)
         self._warmup_ready_adds_total: int | None = None
+        self._ready_for_online = False
         self._pending_update_budget = 0
         self._freeze_logged = False
         restored = self._load_latest_checkpoint()
@@ -579,6 +580,10 @@ class LearnerService:
         logger.debug("LearnerService training loop stopped.")
 
     def export_actor_snapshot(self, *, force: bool = False) -> None:
+        # Warm-up gate (dual-arm-vla): without a snapshot the actor service returns the VLA reference chunk
+        # (source BASE), so the actor takes control only once replay and warm-up updates are complete.
+        if not self._ready_for_online:
+            return
         version = int(jax.device_get(self._state.actor_version))
         if not force and version == 0:
             return
@@ -732,6 +737,7 @@ class LearnerService:
         desired_total_updates = self._desired_total_updates(replay_size, adds_total)
         self._pending_update_budget = max(desired_total_updates - global_step, 0)
         ready_for_online = replay_size >= self._rl_config.warmup_min_size and global_step >= warmup_required_updates
+        self._ready_for_online = ready_for_online
         progress = {
             "replay_size": replay_size,
             "adds_total": adds_total,

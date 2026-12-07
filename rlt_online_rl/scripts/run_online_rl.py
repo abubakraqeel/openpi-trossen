@@ -40,6 +40,8 @@ class Args:
     env_factory: str | None = None
     human_override_factory: str | None = None
     num_episodes: int | None = None
+    # Evaluation: nothing is written to replay (dual-arm-vla).
+    eval: bool = False
 
 
 class DummyFeatureProvider:
@@ -199,6 +201,7 @@ def _run_env_driver(
     env_factory: str | None,
     human_override_factory: str | None,
     num_episodes: int | None,
+    eval_actor_only: bool = False,
 ) -> None:
     log_path = setup_process_logging("env_driver", system, console_level=logging.INFO)
     logger = logging.getLogger("env_driver")
@@ -251,6 +254,7 @@ def _run_env_driver(
         replay_client,
         system.rl,
         system.env_driver,
+        eval_actor_only=eval_actor_only,
         human_override_fn=human_override_fn,
         metrics_path=str(ensure_runtime_dirs(system)["metrics_dir"] / "rollout_metrics.jsonl"),
     )
@@ -417,6 +421,7 @@ def main(args: Args) -> None:
             env_factory=args.env_factory,
             human_override_factory=args.human_override_factory,
             num_episodes=args.num_episodes,
+            eval_actor_only=args.eval,
         )
         return
 
@@ -446,6 +451,7 @@ def main(args: Args) -> None:
                     env_factory=args.env_factory,
                     human_override_factory=args.human_override_factory,
                     num_episodes=args.num_episodes,
+                    eval_actor_only=args.eval,
                 )
             )
             process_map["env_driver"] = processes[-1]

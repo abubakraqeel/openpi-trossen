@@ -192,3 +192,9 @@ def test_create_rlt_policy_from_checkpoint(tmp_path, with_rlt):
     assert result["ref_chunk"].shape == (config.model.action_horizon, 7)
     assert np.all(np.isfinite(result["ref_chunk"]))
     np.testing.assert_array_equal(result["proprio"], obs["state"])
+
+    # Velocities appended to the state reach proprio only: the VLA sees the 7 positions it was trained on.
+    long_obs = {**obs, "state": np.concatenate([obs["state"], np.full(7, 5.0, np.float32)])}
+    long_result = policy.infer(long_obs)
+    np.testing.assert_array_equal(long_result["proprio"], long_obs["state"])
+    np.testing.assert_allclose(long_result["z_rl"], result["z_rl"], atol=1e-6)

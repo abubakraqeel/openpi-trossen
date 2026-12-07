@@ -7,7 +7,11 @@
 > adapter replaces them. `pyproject.toml` now requires Python >=3.11 (the fork's version) and has no `robot`
 > extra. The package is a member of the fork's uv workspace and a dependency of `openpi`. The AgileX task config
 > is kept only as a reference. The Machine A server is `scripts/serve_rlt_policy.py` at the fork root
-> (library: `src/openpi/policies/rlt_policy.py`). Everything else is unchanged so far.
+> (library: `src/openpi/policies/rlt_policy.py`). Changes to the ported code: the learner exports no actor
+> snapshot until warm-up is complete (`ready_for_online`), so the actor service returns the VLA reference
+> (source BASE) until then; `run_online_rl.py --eval` passes `eval_actor_only` to the EnvDriver (nothing is
+> written to replay). Our robot side: `scripts/rlt_trossen_env.py` (EXP-03 config in `configs/tasks/exp03/`),
+> talking to the bridge `scripts/inference/rlt_bridge.py` of dual-arm-vla.
 
 This README describes the `rlt_online_rl` runtime: the lightweight online RL
 system used after the openpi/RLT model has been trained and served. The root

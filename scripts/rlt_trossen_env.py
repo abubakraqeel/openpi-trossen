@@ -1,0 +1,239 @@
+"""Trossen environment for the RLT Stage 2 loop: EXP-03 on the right follower arm, through the robot bridge.
+
+The bridge (dual-arm-vla `scripts/inference/rlt_bridge.py`, project environment) owns the arm, the cameras, the
+hardware lock and the keyboard. This class runs in the env_driver process (trossen-rlt environment), follows
+`rlt_frames_env.FramesChunkEnv`, and talks to the bridge with openpi_client's websocket client. Per chunk:
+
+  1. the chunk-start observation: both images resized to 224 x 224 with openpi's resize_with_pad (the server's
+     own resize then leaves them unchanged), and 14 state values, 7 joint positions then 7 velocities;
+  2. the planner: RLT server (z_rl, 10-step reference), then the actor;
+  3. the actor chunk is clipped to the reference +- cap; above the abort limit the episode ends as a failure
+     and the arm does not move;
+  4. the bridge executes the chunk at 30 Hz and returns the actions actually sent; the step trace holds those;
+  5. the episode ends on the operator's s (success, reward 1) or f, on a stall, or at the time limit (failure).
+
+Settings: a JSON file named by $RLT_ENV_CONFIG (template: rlt_online_rl/configs/tasks/exp03/env.json):
+  bridge        "host:port" of the bridge
+  reset_pose    7 joint targets of the staged start pose
+  time_limit_s  episode time limit L, counted from the end of the reset
+  cap, abort    7 per-joint limits on |actor - reference| (rad; gripper m). null until Step 0 sets them; while
+                null, a chunk from the actor is refused, so only the VLA may act
+  eval_plan     optional JSONL file, one trial per line: {"trial", "reset_id", "condition": "rlt" or "base"};
+                a base trial executes the reference chunk through the same code
+  chunk_log     optional JSONL file, one line per chunk
+
+    RLT_ENV_CONFIG=env.json uv run --project <fork> <fork>/rlt_online_rl/scripts/run_online_rl.py \
+        --config config.yaml --env-factory rlt_trossen_env:TrossenChunkEnv   (with PYTHONPATH=<fork>/scripts)
+"""
+
+import json
+import os
+import pathlib
+import time
+
+import numpy as np
+from openpi_client import image_tools
+from openpi_client.websocket_client_policy import WebsocketClientPolicy
+from rlt_online_rl.replay import TransitionSource
+
+PROMPT = "insert the servo cover into the slot"
+ACTION_DIM = 7
+IMAGE_SIZE = 224
+SUCCESS_KEY, FAILURE_KEY = "s", "f"
+
+
+def limit_chunk(actions: np.ndarray, refs: np.ndarray, cap: np.ndarray, abort: np.ndarray) -> tuple[np.ndarray, int, bool]:
+    """Returns the chunk clipped to refs +- cap, the number of clipped values, and whether any value is above abort."""
+    clipped = np.clip(actions, refs - cap, refs + cap)
+    return clipped, int((clipped != actions).sum()), bool((np.abs(actions - refs) > abort).any())
+
+
+def _joint_vector(value, name: str) -> np.ndarray | None:
+    if value is None:
+        return None
+    vector = np.asarray(value, dtype=np.float32)
+    if vector.shape != (ACTION_DIM,):
+        raise ValueError(f"{name} must have {ACTION_DIM} values, got {vector.shape}")
+    return vector
+
+
+class TrossenChunkEnv:
+    def __init__(self, config_path: str | None = None, *, port=None):
+        cfg = json.loads(pathlib.Path(config_path or os.environ["RLT_ENV_CONFIG"]).read_text())
+        self._reset_pose = _joint_vector(cfg["reset_pose"], "reset_pose")
+        self._time_limit = float(cfg["time_limit_s"])
+        self._cap = _joint_vector(cfg.get("cap"), "cap")
+        self._abort = _joint_vector(cfg.get("abort"), "abort")
+        if (self._cap is None) != (self._abort is None):
+            raise ValueError("set both cap and abort, or neither")
+        if self._cap is not None and not np.all(self._abort > self._cap):
+            raise ValueError("abort must be above cap for every joint")
+        self._plan = None
+        if cfg.get("eval_plan"):
+            lines = pathlib.Path(cfg["eval_plan"]).read_text().splitlines()
+            self._plan = [json.loads(line) for line in lines if line.strip()]
+            if any(t["condition"] not in ("rlt", "base") for t in self._plan):
+                raise ValueError("eval_plan conditions must be 'rlt' or 'base'")
+        self._chunk_log = cfg.get("chunk_log")
+        if port is None:
+            host, port_number = cfg["bridge"].rsplit(":", 1)
+            port = WebsocketClientPolicy(host, int(port_number))
+        self._port = port
+        self._episode = -1
+        self._trial = None
+        self._chunk = 0
+        self._obs = None
+        self._start = 0.0
+
+    def _call(self, cmd: str, **kwargs) -> dict:
+        return self._port.infer({"cmd": cmd, **kwargs})
+
+    @staticmethod
+    def _observation(state, images) -> dict:
+        return {"state": np.asarray(state, dtype=np.float32), "images": images, "prompt": PROMPT}
+
+    def _observe(self) -> dict:
+        result = self._call("observe")
+        images = {
+            cam: np.ascontiguousarray(
+                image_tools.resize_with_pad(np.asarray(img).transpose(1, 2, 0), IMAGE_SIZE, IMAGE_SIZE).transpose(2, 0, 1)
+            )
+            for cam, img in result["images"].items()
+        }
+        return self._observation(result["state"], images)
+
+    def reset(self) -> dict:
+        self._episode += 1
+        self._chunk = 0
+        self._trial = None
+        if self._plan is not None:
+            if self._episode >= len(self._plan):
+                raise RuntimeError(f"evaluation plan finished after {len(self._plan)} trials")
+            self._trial = self._plan[self._episode]
+        note = (
+            f"trial {self._trial['trial']}, reset {self._trial['reset_id']}"
+            if self._trial is not None
+            else f"episode {self._episode}"
+        )
+        # shortcut: one fixed reset pose; the demo-jitter offsets are set by hand at the scene. Upgrade if Step 0
+        # chooses joint-space offsets.
+        self._call("reset", pose=self._reset_pose, note=note)
+        self._obs = self._observe()
+        self._start = time.monotonic()
+        return self._obs
+
+    def execute_chunk(self, *, control_hz: float, policy_planner) -> tuple[dict, list[float], bool, dict]:
+        start_obs = self._obs
+        t0 = time.monotonic()
+        plan = policy_planner(start_obs, 0)
+        planner_s = time.monotonic() - t0
+
+        proposed = np.asarray(plan.action_chunk, dtype=np.float32)[:, :ACTION_DIM]
+        refs = np.asarray(plan.ref_chunk, dtype=np.float32)[:, :ACTION_DIM]
+        if not (np.all(np.isfinite(proposed)) and np.all(np.isfinite(refs))):
+            raise ValueError("planner returned non-finite actions")
+        actions, source = proposed, int(plan.source)
+        if self._trial is not None and self._trial["condition"] == "base":
+            actions, source = refs, int(TransitionSource.BASE)
+
+        clipped_values, aborted = 0, False
+        if source != int(TransitionSource.BASE):
+            if self._cap is None:
+                raise RuntimeError("the actor proposed a chunk, but cap and abort are not set in the env config")
+            actions, clipped_values, aborted = limit_chunk(actions, refs, self._cap, self._abort)
+
+        n = actions.shape[0]
+        if aborted:  # not executed: the arm keeps its last goal
+            sent = actions
+            states = np.repeat(start_obs["state"][None], n, axis=0)
+            result = {"limit_clips": 0, "cap_clamps": 0, "stall": -1}
+            end_obs = start_obs
+        else:
+            result = self._call("execute", actions=actions, hz=float(control_hz))
+            sent = np.asarray(result["sent"], dtype=np.float32)
+            states = np.asarray(result["states"], dtype=np.float32)
+            if len(sent) == 0:
+                raise RuntimeError("bridge executed no step")
+            if len(sent) < n:
+                # shortcut: a stall stops the chunk early; padding with the last goal and state keeps one full
+                # replay window. The stall ends the episode, so no later step depends on it.
+                sent = np.concatenate([sent, np.repeat(sent[-1:], n - len(sent), axis=0)])
+                states = np.concatenate([states, np.repeat(states[-1:], n - len(states), axis=0)])
+            end_obs = self._observe()
+        key = self._call("label")["key"]
+
+        stalled = int(result["stall"]) >= 0
+        timed_out = time.monotonic() - self._start >= self._time_limit
+        if aborted:
+            end = "abort"
+        elif key in (SUCCESS_KEY, FAILURE_KEY):
+            end = "success" if key == SUCCESS_KEY else "failure"
+        elif stalled:
+            end = "stall"
+        elif timed_out:
+            end = "timeout"
+        else:
+            end = None
+        done = end is not None
+        success = int(end == "success")
+
+        # In-chunk steps keep the chunk-start images (one image pair per chunk crosses the socket and the replay
+        # pickle stores it once); chunk-start replay (step_trace_stride 0) reads only chunk starts.
+        observations = [start_obs, *(self._observation(states[k], start_obs["images"]) for k in range(n - 1)), end_obs]
+        rewards = [0.0] * n
+        rewards[-1] = float(success)
+        step_trace = [
+            {
+                "observation": observations[k],
+                "action": sent[k],
+                "ref_action": refs[k],
+                "reward": rewards[k],
+                "next_observation": observations[k + 1],
+                "human_controlled": False,
+                "source": source,
+                "actor_param_version": int(plan.actor_param_version),
+                "done": done and k == n - 1,
+            }
+            for k in range(n)
+        ]
+
+        if self._chunk_log:
+            with open(self._chunk_log, "a") as f:
+                f.write(
+                    json.dumps(
+                        {
+                            "time": time.time(),
+                            "episode": self._episode,
+                            "trial": self._trial,
+                            "chunk": self._chunk,
+                            "planner_ms": planner_s * 1000,
+                            "source": source,
+                            "actor_param_version": int(plan.actor_param_version),
+                            "max_deviation": np.abs(proposed - refs).max(axis=0).round(5).tolist(),
+                            "cap_clipped_values": clipped_values,
+                            "limit_clips": int(result["limit_clips"]),
+                            "cap_clamps": int(result["cap_clamps"]),
+                            "stall_joint": int(result["stall"]),
+                            "key": key,
+                            "end": end,
+                        }
+                    )
+                    + "\n"
+                )
+        self._chunk += 1
+        self._obs = end_obs
+        return (
+            end_obs,
+            rewards,
+            done,
+            {
+                "success": success,
+                "end": end,
+                "intervention_flag": False,
+                "source": source,
+                "step_trace": step_trace,
+                "policy_anchor_offsets": [],
+                "policy_anchor_features": [],
+                "chunk_start_features": plan.start_features,
+            },
+        )

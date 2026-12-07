@@ -4,6 +4,8 @@
 # - the image-token mask goes to the encoder (openpi-RLT passed None, so padded camera slots were encoded,
 #   unlike in our Stage 1 training);
 # - "proprio" is the raw input state, not the normalised one (rlt_online_rl takes proprio from the robot anyway);
+# - the VLA gets only the first action_dim state values (joint positions); the rest (joint velocities) reach
+#   "proprio" only, so the actor can use position and velocity (paper, Appendix B);
 # - loads a Stage 1 checkpoint (params/{vla, rlt_module}) or, for timing only, a plain VLA checkpoint with a
 #   randomly initialised encoder; the encoder stays float32 as in training, the VLA is bfloat16;
 # - the library is separate from the server script so timing code can call it in-process.
@@ -258,6 +260,7 @@ def create_rlt_policy(
     return RLTPolicy(
         model,
         transforms=[
+            lambda data: {**data, "state": np.asarray(data["state"])[..., :action_dim]},
             _transforms.InjectDefaultPrompt(default_prompt),
             *data_config.data_transforms.inputs,
             _transforms.Normalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
