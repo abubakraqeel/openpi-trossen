@@ -1,4 +1,6 @@
+import dataclasses
 import logging
+from typing import Any
 
 import einops
 import flax.nnx as nnx
@@ -61,6 +63,19 @@ def posemb_sincos(
         precision=jax.lax.Precision.HIGHEST,
     )
     return jnp.concatenate([jnp.sin(sinusoid_input), jnp.cos(sinusoid_input)], axis=-1)
+
+
+# Ported from openpi-RLT (commit c1e40ac), Pi0.PrefixInferenceCache. Change: the image-token mask is kept so
+# the RL-token encoder can exclude padded camera slots, as in Stage 1 training.
+@dataclasses.dataclass(frozen=True)
+class PrefixInferenceCache:
+    """Prefix outputs reused by inference-only action sampling."""
+
+    observation: _model.Observation
+    prefix_mask: jnp.ndarray
+    image_prefix_out: jnp.ndarray
+    image_prefix_mask: jnp.ndarray
+    kv_cache: Any
 
 
 class Pi0(_model.BaseModel):
@@ -240,6 +255,78 @@ class Pi0(_model.BaseModel):
             prefix_mask = prefix_mask[:, :num_image_tokens]
 
         return prefix_out, prefix_mask
+
+    # Ported from openpi-RLT (commit c1e40ac), Pi0.prepare_prefix_for_inference; also returns the image-token mask.
+    def prepare_prefix_for_inference(self, observation: _model.Observation) -> PrefixInferenceCache:
+        """Run the prefix once and keep both its final-layer image embeddings and its KV cache (inference only)."""
+        observation = _model.preprocess_observation(None, observation, train=False)
+        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+
+        num_language_tokens = observation.tokenized_prompt.shape[1] if observation.tokenized_prompt is not None else 0
+        num_image_tokens = prefix_tokens.shape[1] - num_language_tokens
+
+        prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
+        positions = jnp.cumsum(prefix_mask, axis=1) - 1
+        (prefix_out, _), kv_cache = self.PaliGemma.llm(
+            [prefix_tokens, None], mask=prefix_attn_mask, positions=positions
+        )
+
+        return PrefixInferenceCache(
+            observation=observation,
+            prefix_mask=prefix_mask,
+            image_prefix_out=prefix_out[:, :num_image_tokens],
+            image_prefix_mask=prefix_mask[:, :num_image_tokens],
+            kv_cache=kv_cache,
+        )
+
+    # Ported from openpi-RLT (commit c1e40ac), Pi0.sample_actions_from_prefix_cache. Same denoising loop as
+    # sample_actions(), reusing the KV cache from prepare_prefix_for_inference().
+    def sample_actions_from_prefix_cache(
+        self,
+        rng: at.KeyArrayLike,
+        cache: PrefixInferenceCache,
+        *,
+        num_steps: int | at.Int[at.Array, ""] = 10,
+        noise: at.Float[at.Array, "b ah ad"] | None = None,
+    ) -> _model.Actions:
+        observation = cache.observation
+        prefix_mask = cache.prefix_mask
+        kv_cache = cache.kv_cache
+
+        dt = -1.0 / num_steps
+        batch_size = observation.state.shape[0]
+        if noise is None:
+            noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
+        prefix_len = prefix_mask.shape[1]
+
+        def step(carry):
+            x_t, time = carry
+            suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
+                observation, x_t, jnp.broadcast_to(time, batch_size)
+            )
+            suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
+            prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
+            full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
+            assert full_attn_mask.shape == (batch_size, suffix_tokens.shape[1], prefix_len + suffix_tokens.shape[1])
+            positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
+
+            (prefix_out, suffix_out), _ = self.PaliGemma.llm(
+                [None, suffix_tokens],
+                mask=full_attn_mask,
+                positions=positions,
+                kv_cache=kv_cache,
+                adarms_cond=[None, adarms_cond],
+            )
+            assert prefix_out is None
+            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+            return x_t + dt * v_t, time + dt
+
+        def cond(carry):
+            _, time = carry
+            return time >= -dt / 2
+
+        x_0, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
+        return x_0
 
     @override
     def sample_actions(
