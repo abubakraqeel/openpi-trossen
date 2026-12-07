@@ -41,7 +41,9 @@ runtime:
   learner_service:
     push_actor_interval_steps: 100
     checkpoint_interval_steps: 1000
-    sample_batch_size: 128
+    # Below warmup_min_size: replay returns min(batch, replay size), and every new batch size
+    # recompiles the update step (about 16 s each on the 5090, frames run of 7 Dec 2026).
+    sample_batch_size: 32
     checkpoint_dir: ../../outputs/rlt_frames_check/checkpoints
     actor_snapshot_path: ../../outputs/rlt_frames_check/actor_snapshot/actor_snapshot.pkl
     replay_url: http://127.0.0.1:9102
