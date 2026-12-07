@@ -9,7 +9,7 @@
 > is kept only as a reference. The Machine A server is `scripts/serve_rlt_policy.py` at the fork root
 > (library: `src/openpi/policies/rlt_policy.py`). Changes to the ported code: the learner exports no actor
 > snapshot until warm-up is complete (`ready_for_online`), so the actor service returns the VLA reference
-> (source BASE) until then; `run_online_rl.py --eval` passes `eval_actor_only` to the EnvDriver (nothing is
+> (source BASE) until then, and the supervisor counts the actor service as ready without a snapshot; `run_online_rl.py --eval` passes `eval_actor_only` to the EnvDriver (nothing is
 > written to replay). Our robot side: `scripts/rlt_trossen_env.py` (EXP-03 config in `configs/tasks/exp03/`),
 > talking to the bridge `scripts/inference/rlt_bridge.py` of dual-arm-vla.
 

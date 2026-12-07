@@ -2,7 +2,12 @@
 
 The bridge (dual-arm-vla `scripts/inference/rlt_bridge.py`, project environment) owns the arm, the cameras, the
 hardware lock and the keyboard. This class runs in the env_driver process (trossen-rlt environment), follows
-`rlt_frames_env.FramesChunkEnv`, and talks to the bridge with openpi_client's websocket client. Per chunk:
+`rlt_frames_env.FramesChunkEnv`, and talks to the bridge with openpi_client's websocket client.
+
+Episodes follow the paper's data collection (Sec. V): the bridge resets the arm as between S4 trials (gripper
+open, home, Enter, S4 start pose); the VLA grasps and carries the cover; the operator presses c above the slot
+and the RL policy controls the critical phase from the next chunk. Chunks before c execute the VLA reference and
+are marked drop_transition, so the env driver stores only the critical phase. Per chunk:
 
   1. the chunk-start observation: both images resized to 224 x 224 with openpi's resize_with_pad (the server's
      own resize then leaves them unchanged), and 14 state values, 7 joint positions then 7 velocities;
@@ -10,12 +15,12 @@ hardware lock and the keyboard. This class runs in the env_driver process (tross
   3. the actor chunk is clipped to the reference +- cap; above the abort limit the episode ends as a failure
      and the arm does not move;
   4. the bridge executes the chunk at 30 Hz and returns the actions actually sent; the step trace holds those;
-  5. the episode ends on the operator's s (success, reward 1) or f, on a stall, or at the time limit (failure).
+  5. the episode ends on the operator's s (success, reward 1) or f, on a stall, or at the time limit (failure);
+     s or f before c ends it with nothing stored.
 
 Settings: a JSON file named by $RLT_ENV_CONFIG (template: rlt_online_rl/configs/tasks/exp03/env.json):
   bridge        "host:port" of the bridge
-  reset_pose    7 joint targets of the staged start pose
-  time_limit_s  episode time limit L, counted from the end of the reset
+  time_limit_s  time limit L of the critical phase, counted from the handover key c
   cap, abort    7 per-joint limits on |actor - reference| (rad; gripper m). null until Step 0 sets them; while
                 null, a chunk from the actor is refused, so only the VLA may act
   eval_plan     optional JSONL file, one trial per line: {"trial", "reset_id", "condition": "rlt" or "base"};
@@ -39,7 +44,7 @@ from rlt_online_rl.replay import TransitionSource
 PROMPT = "insert the servo cover into the slot"
 ACTION_DIM = 7
 IMAGE_SIZE = 224
-SUCCESS_KEY, FAILURE_KEY = "s", "f"
+SUCCESS_KEY, FAILURE_KEY, HANDOVER_KEY = "s", "f", "c"
 
 
 def limit_chunk(actions: np.ndarray, refs: np.ndarray, cap: np.ndarray, abort: np.ndarray) -> tuple[np.ndarray, int, bool]:
@@ -60,7 +65,6 @@ def _joint_vector(value, name: str) -> np.ndarray | None:
 class TrossenChunkEnv:
     def __init__(self, config_path: str | None = None, *, port=None):
         cfg = json.loads(pathlib.Path(config_path or os.environ["RLT_ENV_CONFIG"]).read_text())
-        self._reset_pose = _joint_vector(cfg["reset_pose"], "reset_pose")
         self._time_limit = float(cfg["time_limit_s"])
         self._cap = _joint_vector(cfg.get("cap"), "cap")
         self._abort = _joint_vector(cfg.get("abort"), "abort")
@@ -83,6 +87,7 @@ class TrossenChunkEnv:
         self._trial = None
         self._chunk = 0
         self._obs = None
+        self._critical = False
         self._start = 0.0
 
     def _call(self, cmd: str, **kwargs) -> dict:
@@ -115,11 +120,9 @@ class TrossenChunkEnv:
             if self._trial is not None
             else f"episode {self._episode}"
         )
-        # shortcut: one fixed reset pose; the demo-jitter offsets are set by hand at the scene. Upgrade if Step 0
-        # chooses joint-space offsets.
-        self._call("reset", pose=self._reset_pose, note=note)
+        self._call("reset", note=note)
+        self._critical = False
         self._obs = self._observe()
-        self._start = time.monotonic()
         return self._obs
 
     def execute_chunk(self, *, control_hz: float, policy_planner) -> tuple[dict, list[float], bool, dict]:
@@ -132,8 +135,9 @@ class TrossenChunkEnv:
         refs = np.asarray(plan.ref_chunk, dtype=np.float32)[:, :ACTION_DIM]
         if not (np.all(np.isfinite(proposed)) and np.all(np.isfinite(refs))):
             raise ValueError("planner returned non-finite actions")
+        critical = self._critical
         actions, source = proposed, int(plan.source)
-        if self._trial is not None and self._trial["condition"] == "base":
+        if not critical or (self._trial is not None and self._trial["condition"] == "base"):
             actions, source = refs, int(TransitionSource.BASE)
 
         clipped_values, aborted = 0, False
@@ -163,11 +167,14 @@ class TrossenChunkEnv:
         key = self._call("label")["key"]
 
         stalled = int(result["stall"]) >= 0
-        timed_out = time.monotonic() - self._start >= self._time_limit
+        timed_out = critical and time.monotonic() - self._start >= self._time_limit
+        if not critical and key == HANDOVER_KEY:
+            self._critical = True
+            self._start = time.monotonic()
         if aborted:
             end = "abort"
         elif key in (SUCCESS_KEY, FAILURE_KEY):
-            end = "success" if key == SUCCESS_KEY else "failure"
+            end = ("success" if key == SUCCESS_KEY else "failure") if critical else "ended before handover"
         elif stalled:
             end = "stall"
         elif timed_out:
@@ -206,6 +213,7 @@ class TrossenChunkEnv:
                             "episode": self._episode,
                             "trial": self._trial,
                             "chunk": self._chunk,
+                            "phase": "critical" if critical else "prefix",
                             "planner_ms": planner_s * 1000,
                             "source": source,
                             "actor_param_version": int(plan.actor_param_version),
@@ -230,6 +238,7 @@ class TrossenChunkEnv:
                 "success": success,
                 "end": end,
                 "intervention_flag": False,
+                "drop_transition": not critical,
                 "source": source,
                 "step_trace": step_trace,
                 "policy_anchor_offsets": [],

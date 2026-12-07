@@ -337,10 +337,11 @@ def _wait_for_actor_service_ready(system: OnlineRLSystemConfig, *, logger: loggi
     last_error: Exception | None = None
     while time.time() < deadline:
         try:
+            # dual-arm-vla: any answer counts; -1 (no snapshot yet) is expected while the warm-up gate holds
+            # the snapshot back, and the actor service then returns the VLA reference.
             version = client.get_actor_param_version()
-            if version >= 0:
-                logger.info("actor_service ready actor_param_version=%s", version)
-                return
+            logger.info("actor_service ready actor_param_version=%s", version)
+            return
         except (RuntimeError, urllib_error.URLError, ConnectionError, http.client.HTTPException) as exc:
             last_error = exc
         time.sleep(0.1)
