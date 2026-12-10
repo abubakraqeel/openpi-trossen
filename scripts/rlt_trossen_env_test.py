@@ -18,6 +18,7 @@ class FakeBridge:
         self.stall_after = stall_after
         self.calls = []
         self.executed = []
+        self.poses = []
 
     def infer(self, obs):
         cmd = obs["cmd"]
@@ -28,7 +29,10 @@ class FakeBridge:
                 "images": {cam: np.full((3, 480, 640), 7, dtype=np.uint8) for cam in CAMERAS},
             }
         if cmd == "reset":
-            return {}
+            if obs.get("pose") is None:
+                return {}
+            self.poses.append(np.asarray(obs["pose"]))
+            return {"pose": np.asarray(obs["pose"]) + 0.001, "gripper_effort": 2.0, "gripper_external_effort": -0.5}
         if cmd == "execute":
             actions = np.asarray(obs["actions"])
             self.executed.append(actions)
@@ -172,3 +176,91 @@ def test_stall_ends_the_episode_and_time_limit_counts_from_handover(tmp_path):
     _hand_over(env)  # no time limit during the prefix
     _, _, done, info = _run(env, _plan(0.05))
     assert done and info["end"] == "timeout"
+
+
+POSE = [0.8, 2.3, 1.9, -1.2, 0.0, -0.7, 0.0099]
+JITTER = [0.02, 0.03, 0.03, 0.03, 0.03, 0.0]
+
+
+def _critical_env(tmp_path, bridge, **overrides):
+    cfg = {"start": "critical", "critical_start_pose": POSE, "critical_start_jitter": JITTER, "seed": 7}
+    cfg.update(overrides)
+    return _env(tmp_path, bridge, **cfg)
+
+
+def test_critical_start_stores_the_first_chunk_and_logs_the_reset(tmp_path):
+    bridge = FakeBridge(keys=["c", "s"])
+    env = _critical_env(tmp_path, bridge, chunk_log=str(tmp_path / "chunks.jsonl"))
+    env.reset()
+    assert bridge.calls[:2] == ["reset", "observe"]
+    _, _, done, info = _run(env, _plan(0.05))  # c is ignored: already critical
+    assert not done and not info["drop_transition"] and info["source"] == int(TransitionSource.RL)
+    np.testing.assert_allclose(bridge.executed[0], 0.05)
+    _, rewards, done, info = _run(env, _plan(0.05))
+    assert done and info["success"] == 1 and rewards[-1] == 1.0
+    lines = [json.loads(line) for line in (tmp_path / "chunks.jsonl").read_text().splitlines()]
+    assert lines[0]["event"] == "reset" and lines[0]["gripper_effort"] == 2.0
+    np.testing.assert_allclose(lines[0]["pose_reached"], np.array(lines[0]["pose_sent"]) + 0.001, atol=1e-4)
+    assert [line.get("phase") for line in lines[1:]] == ["critical", "critical"]
+
+
+def test_critical_time_limit_counts_from_reset(tmp_path, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(env_mod.time, "monotonic", lambda: clock[0])
+    env = _critical_env(tmp_path, FakeBridge(), time_limit_s=5)
+    env.reset()
+    clock[0] = 104.0
+    assert not _run(env, _plan(0.0))[2]
+    clock[0] = 105.0
+    _, _, done, info = _run(env, _plan(0.0))
+    assert done and info["end"] == "timeout"
+
+
+def test_critical_jitter_within_bounds_and_gripper_fixed(tmp_path):
+    bridge = FakeBridge()
+    env = _critical_env(tmp_path, bridge)
+    for _ in range(50):
+        env.reset()
+    poses = np.array(bridge.poses)
+    offsets = poses - np.array(POSE, dtype=np.float32)
+    assert np.all(np.abs(offsets[:, :6]) <= np.array(JITTER) + 1e-6)
+    np.testing.assert_allclose(offsets[:, 6], 0.0, atol=1e-7)
+    assert np.all(offsets[:, :5].std(axis=0) > 0.005)  # jitter is applied; joint 5 has jitter 0
+    np.testing.assert_allclose(offsets[:, 5], 0.0, atol=1e-6)
+
+
+def test_critical_eval_reset_id_repeats_the_pose(tmp_path):
+    plan_file = tmp_path / "plan.jsonl"
+    plan_file.write_text(
+        '{"trial": 1, "reset_id": 4, "condition": "base"}\n'
+        '{"trial": 2, "reset_id": 4, "condition": "rlt"}\n'
+        '{"trial": 3, "reset_id": 5, "condition": "rlt"}\n'
+    )
+    bridge = FakeBridge()
+    env = _critical_env(tmp_path, bridge, eval_plan=str(plan_file))
+    for _ in range(3):
+        env.reset()
+    np.testing.assert_array_equal(bridge.poses[0], bridge.poses[1])
+    assert not np.array_equal(bridge.poses[0], bridge.poses[2])
+    other = FakeBridge()  # a new run with the same seed gets the same evaluation poses
+    env = _critical_env(tmp_path, other, eval_plan=str(plan_file))
+    env.reset()
+    np.testing.assert_array_equal(other.poses[0], bridge.poses[0])
+
+
+def test_critical_key_validation(tmp_path):
+    with pytest.raises(ValueError, match="start must be"):
+        _env(tmp_path, FakeBridge(), start="midway")
+    for bad, match in (
+        ({"critical_start_pose": None}, "critical_start_pose"),
+        ({"critical_start_pose": POSE[:6]}, "critical_start_pose"),
+        ({"critical_start_pose": [float("nan")] * 7}, "critical_start_pose"),
+        ({"critical_start_jitter": JITTER + [0.0]}, "critical_start_jitter"),
+        ({"critical_start_jitter": [-0.01] * 6}, "critical_start_jitter"),
+        ({"seed": None}, "seed"),
+        ({"seed": 1.5}, "seed"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            _critical_env(tmp_path, FakeBridge(), **bad)
+    env = _env(tmp_path, FakeBridge(), start="handover", critical_start_pose=None, seed=None)  # ignored
+    env.reset()

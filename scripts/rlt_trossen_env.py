@@ -4,10 +4,19 @@ The bridge (dual-arm-vla `scripts/inference/rlt_bridge.py`, project environment)
 hardware lock and the keyboard. This class runs in the env_driver process (trossen-rlt environment), follows
 `rlt_frames_env.FramesChunkEnv`, and talks to the bridge with openpi_client's websocket client.
 
-Episodes follow the paper's data collection (Sec. V): the bridge resets the arm as between S4 trials (gripper
-open, home, Enter, S4 start pose); the VLA grasps and carries the cover; the operator presses c above the slot
-and the RL policy controls the critical phase from the next chunk. Chunks before c execute the VLA reference and
-are marked drop_transition, so the env driver stores only the critical phase. Per chunk:
+Two episode starts (env.json `start`):
+  handover  (default) the paper's data collection (Sec. V): the bridge resets the arm as between S4 trials
+            (gripper open, home, Enter, S4 start pose); the VLA grasps and carries the cover; the operator presses
+            c above the slot and the RL policy controls the critical phase from the next chunk. Chunks before c
+            execute the VLA reference and are marked drop_transition, so the env driver stores only the critical
+            phase.
+  critical  the paper's critical-phase setting (Sec. VI-A, App. B): every reset puts the arm just before the
+            critical phase, cover in the gripper, at critical_start_pose plus a uniform per-joint offset within
+            +- critical_start_jitter (joints 0-5; the gripper goal is not jittered). The RL policy controls from
+            the first chunk, every chunk is stored, the time limit counts from the reset, and c is ignored. The
+            offsets come from a generator seeded with `seed`; during an eval_plan trial from (seed, reset_id),
+            so an evaluation reset repeats exactly.
+Per chunk:
 
   1. the chunk-start observation: both images resized to 224 x 224 with openpi's resize_with_pad (the server's
      own resize then leaves them unchanged), and 14 state values, 7 joint positions then 7 velocities;
@@ -20,12 +29,17 @@ are marked drop_transition, so the env driver stores only the critical phase. Pe
 
 Settings: a JSON file named by $RLT_ENV_CONFIG (template: rlt_online_rl/configs/tasks/exp03/env.json):
   bridge        "host:port" of the bridge
-  time_limit_s  time limit L of the critical phase, counted from the handover key c
+  time_limit_s  time limit L of the critical phase, counted from the handover key c (critical start: from the reset)
+  start         "handover" (default) or "critical"
+  critical_start_pose    7 values: joints 0-5 (rad) and the gripper goal (m); required when start is "critical"
+  critical_start_jitter  6 values (rad, >= 0); required when start is "critical"
+  seed          integer; required when start is "critical"
   cap, abort    7 per-joint limits on |actor - reference| (rad; gripper m). null until Step 0 sets them; while
                 null, a chunk from the actor is refused, so only the VLA may act
   eval_plan     optional JSONL file, one trial per line: {"trial", "reset_id", "condition": "rlt" or "base"};
                 a base trial executes the reference chunk through the same code
-  chunk_log     optional JSONL file, one line per chunk
+  chunk_log     optional JSONL file, one line per chunk; with the critical start also one line per reset with the
+                pose sent and the pose reached
 
     RLT_ENV_CONFIG=env.json uv run --project <fork> <fork>/rlt_online_rl/scripts/run_online_rl.py \
         --config config.yaml --env-factory rlt_trossen_env:TrossenChunkEnv   (with PYTHONPATH=<fork>/scripts)
@@ -79,6 +93,21 @@ class TrossenChunkEnv:
             if any(t["condition"] not in ("rlt", "base") for t in self._plan):
                 raise ValueError("eval_plan conditions must be 'rlt' or 'base'")
         self._chunk_log = cfg.get("chunk_log")
+        self._start_mode = cfg.get("start", "handover")
+        if self._start_mode not in ("handover", "critical"):
+            raise ValueError("start must be 'handover' or 'critical'")
+        if self._start_mode == "critical":
+            self._pose = _joint_vector(cfg.get("critical_start_pose"), "critical_start_pose")
+            jitter = cfg.get("critical_start_jitter")
+            self._jitter = None if jitter is None else np.asarray(jitter, dtype=np.float64)
+            self._seed = cfg.get("seed")
+            if self._pose is None or not np.all(np.isfinite(self._pose)):
+                raise ValueError("critical start: critical_start_pose needs 7 finite values")
+            if self._jitter is None or self._jitter.shape != (ACTION_DIM - 1,) or not np.all(self._jitter >= 0):
+                raise ValueError("critical start: critical_start_jitter needs 6 values >= 0")
+            if not isinstance(self._seed, int) or isinstance(self._seed, bool):
+                raise ValueError("critical start: seed must be an integer")
+            self._rng = np.random.default_rng(self._seed)
         if port is None:
             host, port_number = cfg["bridge"].rsplit(":", 1)
             port = WebsocketClientPolicy(host, int(port_number))
@@ -89,6 +118,18 @@ class TrossenChunkEnv:
         self._obs = None
         self._critical = False
         self._start = 0.0
+
+    def _log(self, record: dict) -> None:
+        if self._chunk_log:
+            with open(self._chunk_log, "a") as f:
+                f.write(json.dumps({"time": time.time(), "episode": self._episode, "trial": self._trial, **record}) + "\n")
+
+    def critical_pose(self) -> np.ndarray:
+        """critical_start_pose plus a uniform offset within +- jitter on joints 0-5; repeatable per eval reset_id."""
+        rng = self._rng if self._trial is None else np.random.default_rng([self._seed, int(self._trial["reset_id"])])
+        pose = self._pose.astype(np.float64)
+        pose[: ACTION_DIM - 1] += rng.uniform(-self._jitter, self._jitter)
+        return pose
 
     def _call(self, cmd: str, **kwargs) -> dict:
         return self._port.infer({"cmd": cmd, **kwargs})
@@ -120,8 +161,23 @@ class TrossenChunkEnv:
             if self._trial is not None
             else f"episode {self._episode}"
         )
-        self._call("reset", note=note)
-        self._critical = False
+        if self._start_mode == "critical":
+            pose = self.critical_pose()
+            result = self._call("reset", note=note, pose=pose.astype(np.float32))
+            self._critical = True
+            self._start = time.monotonic()
+            self._log(
+                {
+                    "event": "reset",
+                    "pose_sent": pose.round(5).tolist(),
+                    "pose_reached": np.asarray(result["pose"], dtype=np.float64).round(5).tolist(),
+                    "gripper_effort": result.get("gripper_effort"),
+                    "gripper_external_effort": result.get("gripper_external_effort"),
+                }
+            )
+        else:
+            self._call("reset", note=note)
+            self._critical = False
         self._obs = self._observe()
         return self._obs
 
@@ -168,7 +224,7 @@ class TrossenChunkEnv:
 
         stalled = int(result["stall"]) >= 0
         timed_out = critical and time.monotonic() - self._start >= self._time_limit
-        if not critical and key == HANDOVER_KEY:
+        if not critical and key == HANDOVER_KEY:  # never reached with the critical start
             self._critical = True
             self._start = time.monotonic()
         if aborted:
@@ -204,30 +260,22 @@ class TrossenChunkEnv:
             for k in range(n)
         ]
 
-        if self._chunk_log:
-            with open(self._chunk_log, "a") as f:
-                f.write(
-                    json.dumps(
-                        {
-                            "time": time.time(),
-                            "episode": self._episode,
-                            "trial": self._trial,
-                            "chunk": self._chunk,
-                            "phase": "critical" if critical else "prefix",
-                            "planner_ms": planner_s * 1000,
-                            "source": source,
-                            "actor_param_version": int(plan.actor_param_version),
-                            "max_deviation": np.abs(proposed - refs).max(axis=0).round(5).tolist(),
-                            "cap_clipped_values": clipped_values,
-                            "limit_clips": int(result["limit_clips"]),
-                            "cap_clamps": int(result["cap_clamps"]),
-                            "stall_joint": int(result["stall"]),
-                            "key": key,
-                            "end": end,
-                        }
-                    )
-                    + "\n"
-                )
+        self._log(
+            {
+                "chunk": self._chunk,
+                "phase": "critical" if critical else "prefix",
+                "planner_ms": planner_s * 1000,
+                "source": source,
+                "actor_param_version": int(plan.actor_param_version),
+                "max_deviation": np.abs(proposed - refs).max(axis=0).round(5).tolist(),
+                "cap_clipped_values": clipped_values,
+                "limit_clips": int(result["limit_clips"]),
+                "cap_clamps": int(result["cap_clamps"]),
+                "stall_joint": int(result["stall"]),
+                "key": key,
+                "end": end,
+            }
+        )
         self._chunk += 1
         self._obs = end_obs
         return (
