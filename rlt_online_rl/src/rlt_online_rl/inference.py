@@ -136,6 +136,7 @@ class PolicyPlan:
     source: int
     start_features: ChunkFeatures
     actor_param_version: int = -1
+    full_ref_chunk: np.ndarray | None = None  # the server's whole plan (e.g. 50 steps), before the cut to chunk_len
 
 
 def _coerce_feature_vector(name: str, value: Any, expected_dim: int) -> np.ndarray:
@@ -740,11 +741,8 @@ class EnvDriver:
 
             def _policy_planner(plan_observation: dict[str, Any], local_step: int) -> PolicyPlan:
                 nonlocal fallback_count, intervention_count, plan_request_count
-                current = normalize_feature_payload(
-                    self._feature_provider.get_features(plan_observation),
-                    self._rl_config,
-                    observation=plan_observation,
-                )
+                raw_payload = self._feature_provider.get_features(plan_observation)
+                current = normalize_feature_payload(raw_payload, self._rl_config, observation=plan_observation)
                 current_features = _chunk_features_from_payload(current, self._rl_config)
                 ref_chunk = current_features.ref_chunk
                 refine = maybe_refine_chunk(
@@ -792,6 +790,7 @@ class EnvDriver:
                     source=int(source),
                     start_features=current_features,
                     actor_param_version=actor_param_version,
+                    full_ref_chunk=np.asarray(raw_payload["ref_chunk"], dtype=np.float32),
                 )
 
             next_observation, rewards, done, info = self._execute_chunk(observation, _policy_planner)

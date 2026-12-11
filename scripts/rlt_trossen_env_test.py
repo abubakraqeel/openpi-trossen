@@ -291,3 +291,19 @@ def test_no_video_without_video_dir(tmp_path):
     env.reset()
     _run(env, _plan(0.05))
     assert bridge.videos == [] and "video_stop" not in bridge.calls
+
+
+def test_full_plan_saved_per_episode(tmp_path):
+    bridge = FakeBridge(keys=["", "s"])
+    env = _critical_env(tmp_path, bridge, chunk_log=str(tmp_path / "chunks.jsonl"), plan_dir=str(tmp_path / "plans"))
+    env.reset()
+    for k in range(2):
+        plan = _plan(0.05)
+        plan.full_ref_chunk = np.full((1, 50, 32), k, dtype=np.float32)  # server shape, padded action dim
+        _run(env, plan)
+    files = list((tmp_path / "plans").glob("episode_000_*.npz"))
+    assert len(files) == 1
+    plans = np.load(files[0])["plans"]
+    assert plans.shape == (2, 50, 7) and plans[1].max() == 1
+    last = json.loads((tmp_path / "chunks.jsonl").read_text().splitlines()[-1])
+    assert last["plans"] == str(files[0])

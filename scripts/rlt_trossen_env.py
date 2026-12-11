@@ -43,6 +43,9 @@ Settings: a JSON file named by $RLT_ENV_CONFIG (template: rlt_online_rl/configs/
   video_dir     optional folder: the bridge records both cameras per episode into
                 <video_dir>/episode_<NNN>_<HHMMSS> (env episode counter, local start time); the video summary
                 goes on the episode's last chunk_log line
+  plan_dir      optional folder: the server's whole plan at every chunk start (all its steps, e.g. 50, not only
+                the 10 executed), joints and gripper in absolute units, as <plan_dir>/<episode name>.npz with
+                `plans` [chunks, steps, 7]; the episode name matches the video folder
 
     RLT_ENV_CONFIG=env.json uv run --project <fork> <fork>/rlt_online_rl/scripts/run_online_rl.py \
         --config config.yaml --env-factory rlt_trossen_env:TrossenChunkEnv   (with PYTHONPATH=<fork>/scripts)
@@ -97,6 +100,9 @@ class TrossenChunkEnv:
                 raise ValueError("eval_plan conditions must be 'rlt' or 'base'")
         self._chunk_log = cfg.get("chunk_log")
         self._video_dir = cfg.get("video_dir")
+        self._plan_dir = cfg.get("plan_dir")
+        self._plans = []
+        self._name = ""
         self._start_mode = cfg.get("start", "handover")
         if self._start_mode not in ("handover", "critical"):
             raise ValueError("start must be 'handover' or 'critical'")
@@ -165,11 +171,12 @@ class TrossenChunkEnv:
             if self._trial is not None
             else f"episode {self._episode}"
         )
+        # the time keeps a resumed run's names apart (the episode counter restarts at 0)
+        self._name = f"episode_{self._episode:03d}_{time.strftime('%H%M%S')}"
+        self._plans = []
         video = {}
-        if self._video_dir:
-            # absolute: the bridge runs in another working directory; the time keeps a resumed run's folders apart
-            name = f"episode_{self._episode:03d}_{time.strftime('%H%M%S')}"
-            video = {"video": str(pathlib.Path(self._video_dir).resolve() / name)}
+        if self._video_dir:  # absolute: the bridge runs in another working directory
+            video = {"video": str(pathlib.Path(self._video_dir).resolve() / self._name)}
         if self._start_mode == "critical":
             pose = self.critical_pose()
             result = self._call("reset", note=note, pose=pose.astype(np.float32), **video)
@@ -201,6 +208,10 @@ class TrossenChunkEnv:
         refs = np.asarray(plan.ref_chunk, dtype=np.float32)[:, :ACTION_DIM]
         if not (np.all(np.isfinite(proposed)) and np.all(np.isfinite(refs))):
             raise ValueError("planner returned non-finite actions")
+        full = getattr(plan, "full_ref_chunk", None)
+        if self._plan_dir and full is not None:
+            full = np.asarray(full, dtype=np.float32)
+            self._plans.append(full.reshape(-1, full.shape[-1])[:, :ACTION_DIM])
         critical = self._critical
         actions, source = proposed, int(plan.source)
         if not critical or (self._trial is not None and self._trial["condition"] == "base"):
@@ -250,6 +261,11 @@ class TrossenChunkEnv:
         done = end is not None
         success = int(end == "success")
         video = {"video": self._call("video_stop")} if done and self._video_dir else {}
+        if done and self._plans:
+            path = pathlib.Path(self._plan_dir) / f"{self._name}.npz"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            np.savez(path, plans=np.stack(self._plans))
+            video["plans"] = str(path)
 
         # In-chunk steps keep the chunk-start images (one image pair per chunk crosses the socket and the replay
         # pickle stores it once); chunk-start replay (step_trace_stride 0) reads only chunk starts.
