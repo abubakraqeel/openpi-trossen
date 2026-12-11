@@ -40,6 +40,9 @@ Settings: a JSON file named by $RLT_ENV_CONFIG (template: rlt_online_rl/configs/
                 a base trial executes the reference chunk through the same code
   chunk_log     optional JSONL file, one line per chunk; with the critical start also one line per reset with the
                 pose sent and the pose reached
+  video_dir     optional folder: the bridge records both cameras per episode into
+                <video_dir>/episode_<NNN>_<HHMMSS> (env episode counter, local start time); the video summary
+                goes on the episode's last chunk_log line
 
     RLT_ENV_CONFIG=env.json uv run --project <fork> <fork>/rlt_online_rl/scripts/run_online_rl.py \
         --config config.yaml --env-factory rlt_trossen_env:TrossenChunkEnv   (with PYTHONPATH=<fork>/scripts)
@@ -93,6 +96,7 @@ class TrossenChunkEnv:
             if any(t["condition"] not in ("rlt", "base") for t in self._plan):
                 raise ValueError("eval_plan conditions must be 'rlt' or 'base'")
         self._chunk_log = cfg.get("chunk_log")
+        self._video_dir = cfg.get("video_dir")
         self._start_mode = cfg.get("start", "handover")
         if self._start_mode not in ("handover", "critical"):
             raise ValueError("start must be 'handover' or 'critical'")
@@ -161,14 +165,20 @@ class TrossenChunkEnv:
             if self._trial is not None
             else f"episode {self._episode}"
         )
+        video = {}
+        if self._video_dir:
+            # absolute: the bridge runs in another working directory; the time keeps a resumed run's folders apart
+            name = f"episode_{self._episode:03d}_{time.strftime('%H%M%S')}"
+            video = {"video": str(pathlib.Path(self._video_dir).resolve() / name)}
         if self._start_mode == "critical":
             pose = self.critical_pose()
-            result = self._call("reset", note=note, pose=pose.astype(np.float32))
+            result = self._call("reset", note=note, pose=pose.astype(np.float32), **video)
             self._critical = True
             self._start = time.monotonic()
             self._log(
                 {
                     "event": "reset",
+                    **video,
                     "pose_sent": pose.round(5).tolist(),
                     "pose_reached": np.asarray(result["pose"], dtype=np.float64).round(5).tolist(),
                     "gripper_effort": result.get("gripper_effort"),
@@ -176,7 +186,7 @@ class TrossenChunkEnv:
                 }
             )
         else:
-            self._call("reset", note=note)
+            self._call("reset", note=note, **video)
             self._critical = False
         self._obs = self._observe()
         return self._obs
@@ -239,6 +249,7 @@ class TrossenChunkEnv:
             end = None
         done = end is not None
         success = int(end == "success")
+        video = {"video": self._call("video_stop")} if done and self._video_dir else {}
 
         # In-chunk steps keep the chunk-start images (one image pair per chunk crosses the socket and the replay
         # pickle stores it once); chunk-start replay (step_trace_stride 0) reads only chunk starts.
@@ -274,6 +285,7 @@ class TrossenChunkEnv:
                 "stall_joint": int(result["stall"]),
                 "key": key,
                 "end": end,
+                **video,
             }
         )
         self._chunk += 1

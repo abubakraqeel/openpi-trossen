@@ -19,10 +19,15 @@ class FakeBridge:
         self.calls = []
         self.executed = []
         self.poses = []
+        self.videos = []
 
     def infer(self, obs):
         cmd = obs["cmd"]
         self.calls.append(cmd)
+        if cmd == "video_stop":
+            return {"error": None, "cameras": {"cam_high": {"frames": 30}}}
+        if cmd == "reset" and obs.get("video"):
+            self.videos.append(obs["video"])
         if cmd == "observe":
             return {
                 "state": np.arange(14, dtype=np.float32),
@@ -264,3 +269,25 @@ def test_critical_key_validation(tmp_path):
             _critical_env(tmp_path, FakeBridge(), **bad)
     env = _env(tmp_path, FakeBridge(), start="handover", critical_start_pose=None, seed=None)  # ignored
     env.reset()
+
+
+def test_video_per_episode_with_the_summary_on_the_last_chunk(tmp_path):
+    bridge = FakeBridge(keys=["", "s"])
+    env = _critical_env(tmp_path, bridge, chunk_log=str(tmp_path / "chunks.jsonl"), video_dir=str(tmp_path / "videos"))
+    env.reset()
+    assert len(bridge.videos) == 1 and bridge.videos[0].startswith(str((tmp_path / "videos" / "episode_000_").resolve()))
+    _run(env, _plan(0.05))
+    assert "video_stop" not in bridge.calls
+    _run(env, _plan(0.05))
+    assert bridge.calls.count("video_stop") == 1
+    lines = [json.loads(line) for line in (tmp_path / "chunks.jsonl").read_text().splitlines()]
+    assert lines[0]["video"] == bridge.videos[0]
+    assert "video" not in lines[1] and lines[2]["video"]["cameras"]["cam_high"]["frames"] == 30
+
+
+def test_no_video_without_video_dir(tmp_path):
+    bridge = FakeBridge(keys=["s"])
+    env = _critical_env(tmp_path, bridge)
+    env.reset()
+    _run(env, _plan(0.05))
+    assert bridge.videos == [] and "video_stop" not in bridge.calls
