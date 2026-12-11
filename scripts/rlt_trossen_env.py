@@ -123,6 +123,12 @@ class TrossenChunkEnv:
             port = WebsocketClientPolicy(host, int(port_number))
         self._port = port
         self._episode = -1
+        if self._chunk_log and pathlib.Path(self._chunk_log).exists():
+            # a resumed run continues the numbering (video and plan names, eval_plan position).
+            # shortcut: an episode cut off by a crash keeps its number here but not in replay; fine while
+            # resumes follow a clean stop, else map to the driver's episode_id.
+            lines = pathlib.Path(self._chunk_log).read_text().splitlines()
+            self._episode = max((json.loads(line)["episode"] for line in lines if line.strip()), default=-1)
         self._trial = None
         self._chunk = 0
         self._obs = None

@@ -307,3 +307,16 @@ def test_full_plan_saved_per_episode(tmp_path):
     assert plans.shape == (2, 50, 7) and plans[1].max() == 1
     last = json.loads((tmp_path / "chunks.jsonl").read_text().splitlines()[-1])
     assert last["plans"] == str(files[0])
+
+
+def test_resumed_run_continues_the_episode_numbering(tmp_path):
+    log = tmp_path / "chunks.jsonl"
+    env = _critical_env(tmp_path, FakeBridge(keys=["s"]), chunk_log=str(log))
+    env.reset()
+    _run(env, _plan(0.05))
+    env = _critical_env(tmp_path, FakeBridge(keys=["s"]), chunk_log=str(log), video_dir=str(tmp_path / "v"))
+    env.reset()
+    _run(env, _plan(0.05))
+    assert [json.loads(line)["episode"] for line in log.read_text().splitlines()] == [0, 0, 1, 1]
+    assert (tmp_path / "v").exists() is False  # the fake bridge writes no video; the name is checked below
+    assert env._name.startswith("episode_001_")
