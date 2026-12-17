@@ -13,13 +13,16 @@ CAMERAS = ("cam_high", "cam_right_wrist")
 class FakeBridge:
     """Answers the bridge commands in memory; records every command and executed chunk."""
 
-    def __init__(self, keys=(), stall_after=None):
+    def __init__(self, keys=(), stall_after=None, regrasp_result=None):
         self.keys = list(keys)
         self.stall_after = stall_after
         self.calls = []
         self.executed = []
         self.poses = []
         self.videos = []
+        self.regrasps = []
+        self.reset_obs = []
+        self.regrasp_result = regrasp_result or {"held": True, "keep": True}
 
     def infer(self, obs):
         cmd = obs["cmd"]
@@ -28,6 +31,11 @@ class FakeBridge:
             return {"error": None, "cameras": {"cam_high": {"frames": 30}}}
         if cmd == "reset" and obs.get("video"):
             self.videos.append(obs["video"])
+        if cmd == "reset":
+            self.reset_obs.append(obs)
+        if cmd == "regrasp":
+            self.regrasps.append(obs)
+            return self.regrasp_result
         if cmd == "observe":
             return {
                 "state": np.arange(14, dtype=np.float32),
@@ -37,7 +45,8 @@ class FakeBridge:
             if obs.get("pose") is None:
                 return {}
             self.poses.append(np.asarray(obs["pose"]))
-            return {"pose": np.asarray(obs["pose"]) + 0.001, "gripper_effort": 2.0, "gripper_external_effort": -0.5}
+            return {"held": True, "pose": np.asarray(obs["pose"]) + 0.001, "gripper_effort": 2.0,
+                    "gripper_external_effort": -0.5}
         if cmd == "execute":
             actions = np.asarray(obs["actions"])
             self.executed.append(actions)
@@ -207,6 +216,77 @@ def test_critical_start_stores_the_first_chunk_and_logs_the_reset(tmp_path):
     assert lines[0]["event"] == "reset" and lines[0]["gripper_effort"] == 2.0
     np.testing.assert_allclose(lines[0]["pose_reached"], np.array(lines[0]["pose_sent"]) + 0.001, atol=1e-4)
     assert [line.get("phase") for line in lines[1:]] == ["critical", "critical"]
+
+
+def _auto_env(tmp_path, bridge, **overrides):
+    return _critical_env(tmp_path, bridge, lift_m=0.03, **overrides)
+
+
+def test_success_regrasps_lifts_and_carries_the_cover_without_a_manual_reset(tmp_path):
+    bridge = FakeBridge(keys=["c", "s"])
+    env = _auto_env(tmp_path, bridge)
+    env.reset()
+    _run(env, _plan(0.0))
+    _, _, done, info = _run(env, _plan(0.0))
+    assert done and info["end"] == "success"
+    env.reset()
+    assert bridge.calls[-3:-1] == ["regrasp", "reset"]
+    np.testing.assert_allclose(bridge.regrasps[0]["pose"], [0, 1, 2, 3, 4, 5, POSE[6]])
+    assert bridge.regrasps[0]["lift_m"] == 0.03 and bridge.regrasps[0]["ask"] is False
+    assert bridge.reset_obs[-1]["keep_grip"] is True
+    assert bridge.calls.count("reset") == 2  # the first reset and the carry; no manual reset
+
+
+def test_timeout_regrasps_and_asks_the_operator(tmp_path, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(env_mod.time, "monotonic", lambda: clock[0])
+    bridge = FakeBridge()
+    env = _auto_env(tmp_path, bridge, time_limit_s=5)
+    env.reset()
+    clock[0] = 105.0
+    _, _, done, info = _run(env, _plan(0.0))
+    assert done and info["end"] == "timeout"
+    env.reset()
+    assert bridge.regrasps[0]["ask"] is True
+    assert bridge.calls[-3:-1] == ["regrasp", "reset"]
+
+
+def test_operator_release_after_a_timeout_falls_back_to_manual(tmp_path, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(env_mod.time, "monotonic", lambda: clock[0])
+    bridge = FakeBridge(regrasp_result={"held": True, "keep": False})
+    env = _auto_env(tmp_path, bridge, time_limit_s=5)
+    env.reset()
+    clock[0] = 105.0
+    _run(env, _plan(0.0))
+    env.reset()
+    assert bridge.calls[-3:-1] == ["regrasp", "reset"]
+    assert "keep_grip" not in bridge.reset_obs[-1] and bridge.reset_obs[-1]["pose"] is not None
+
+
+def test_cover_not_held_at_the_release_pose_falls_back_to_manual(tmp_path):
+    bridge = FakeBridge(keys=["c", "s"], regrasp_result={"held": False, "keep": False})
+    env = _auto_env(tmp_path, bridge)
+    env.reset()
+    _run(env, _plan(0.0))
+    _run(env, _plan(0.0))
+    env.reset()
+    assert bridge.calls[-3:-1] == ["regrasp", "reset"] and "keep_grip" not in bridge.reset_obs[-1]
+
+
+def test_failure_keeps_the_manual_reset(tmp_path):
+    bridge = FakeBridge(keys=["c", "f"])
+    env = _auto_env(tmp_path, bridge)
+    env.reset()
+    _run(env, _plan(0.0))
+    _run(env, _plan(0.0))
+    env.reset()
+    assert "regrasp" not in bridge.calls and bridge.calls.count("reset") == 2
+
+
+def test_lift_needs_the_critical_start(tmp_path):
+    with pytest.raises(ValueError, match="lift_m"):
+        _env(tmp_path, FakeBridge(), lift_m=0.03)
 
 
 def test_critical_time_limit_counts_from_reset(tmp_path, monkeypatch):

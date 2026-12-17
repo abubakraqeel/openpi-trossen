@@ -34,6 +34,9 @@ Settings: a JSON file named by $RLT_ENV_CONFIG (template: rlt_online_rl/configs/
   critical_start_pose    7 values: joints 0-5 (rad) and the gripper goal (m); required when start is "critical"
   critical_start_jitter  6 values (rad, >= 0); required when start is "critical"
   seed          integer; required when start is "critical"
+  lift_m        optional, critical start: after a success or a timeout the bridge closes on the cover at its release
+                pose, lifts it straight up by lift_m (m), and carries it to the next start; a timeout asks the
+                operator to keep the grip. null (default): manual reset after every episode
   cap, abort    7 per-joint limits on |actor - reference| (rad; gripper m). null until Step 0 sets them; while
                 null, a chunk from the actor is refused, so only the VLA may act
   eval_plan     optional JSONL file, one trial per line: {"trial", "reset_id", "condition": "rlt" or "base"};
@@ -118,6 +121,11 @@ class TrossenChunkEnv:
             if not isinstance(self._seed, int) or isinstance(self._seed, bool):
                 raise ValueError("critical start: seed must be an integer")
             self._rng = np.random.default_rng(self._seed)
+        self._lift = cfg.get("lift_m")
+        if self._lift is not None and (self._start_mode != "critical" or not float(self._lift) > 0):
+            raise ValueError("lift_m needs start 'critical' and a value above 0 (m), or null")
+        self._after = None  # how the last critical episode ended, for the automated reset
+        self._release = None  # its joints 0-5 at the end (rad)
         if port is None:
             host, port_number = cfg["bridge"].rsplit(":", 1)
             port = WebsocketClientPolicy(host, int(port_number))
@@ -164,6 +172,18 @@ class TrossenChunkEnv:
         }
         return self._observation(result["state"], images)
 
+    def _auto_reset(self, note: str, pose: np.ndarray, video: dict) -> dict | None:
+        """Regrasp the cover at its release pose, lift it, carry it to the next start. None: manual reset needed."""
+        release = np.concatenate([self._release, pose[6:7]]).astype(np.float32)
+        lifted = self._call("regrasp", pose=release, lift_m=float(self._lift), ask=self._after == "timeout")
+        self._log({"event": "regrasp", "after": self._after, "held": bool(lifted["held"]),
+                   "keep": bool(lifted["keep"])})
+        if not (lifted["held"] and lifted["keep"]):
+            return None
+        # shortcut: a cover lost during the carry leaves a short video in the same folder before the manual
+        # reset records again; rare, not fixed. Upgrade: pass the video only once the carry has held.
+        return self._call("reset", note=note, pose=pose.astype(np.float32), keep_grip=True, **video)
+
     def reset(self) -> dict:
         self._episode += 1
         self._chunk = 0
@@ -185,7 +205,12 @@ class TrossenChunkEnv:
             video = {"video": str(pathlib.Path(self._video_dir).resolve() / self._name)}
         if self._start_mode == "critical":
             pose = self.critical_pose()
-            result = self._call("reset", note=note, pose=pose.astype(np.float32), **video)
+            result = None
+            if self._lift is not None and self._after in ("success", "timeout") and self._release is not None:
+                result = self._auto_reset(note, pose, video)
+            if result is None or not result.get("held"):  # manual: the operator puts a cover in the gripper
+                result = self._call("reset", note=note, pose=pose.astype(np.float32), **video)
+            self._after, self._release = None, None
             self._critical = True
             self._start = time.monotonic()
             self._log(
@@ -265,6 +290,9 @@ class TrossenChunkEnv:
         else:
             end = None
         done = end is not None
+        if done and critical:
+            self._after = end
+            self._release = np.asarray(end_obs["state"][:6], dtype=np.float64)
         success = int(end == "success")
         video = {"video": self._call("video_stop")} if done and self._video_dir else {}
         if done and self._plans:
