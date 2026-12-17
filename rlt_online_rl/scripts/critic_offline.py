@@ -18,6 +18,10 @@ Variants (--variant):
              metrics/chunks.jsonl has end "timeout"
   clip_peb   clip and peb
   bc10       online BC weight 10 instead of 5 (the warm-up value), so the actor stays closer to the VLA online
+  smooth     TD3 target policy smoothing (Fujimoto et al. 2018, Sec. 5.3): the target action is the target actor's
+             mean plus clip(N(0, 0.2), -0.5, 0.5) in normalised action units, instead of fixed_std (0.002) noise
+  ofn        output feature normalisation of the critic (Hussing et al. 2024, Sec. 4.1): the last hidden features are
+             scaled to unit L2 norm before the output layer; the actor is unchanged
 
 Scores after every --eval-every online episodes, on the online episodes seen so far (in-sample) and on the next
 --heldout online episodes (not trained on yet):
@@ -133,7 +137,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run", required=True)
     ap.add_argument("--config", required=True)
-    ap.add_argument("--variant", choices=("base", "clip", "time", "clip_time", "utd1", "peb", "clip_peb", "bc10"), default="base")
+    ap.add_argument("--variant", choices=("base", "clip", "time", "clip_time", "utd1", "peb", "clip_peb", "bc10", "smooth", "ofn"), default="base")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--online-start", type=int, default=14)
     ap.add_argument("--warmup-updates", type=int, default=None, help="default: warmup_post_collect_updates")
@@ -151,6 +155,32 @@ def main(argv=None):
     if args.variant in ("clip", "clip_time", "clip_peb"):
         unclipped = networks.build_td_target
         networks.build_td_target = lambda *a, **k: jnp.clip(unclipped(*a, **k), 0.0, 1.0)
+    if args.variant == "smooth":
+        def smoothed_target(target_actor, target_actor_params, target_critic, target_critic_params, next_z_rl,
+                            next_proprio, next_ref_chunk, rewards, done, gamma, rng):
+            mu, _ = target_actor.actor_dist(target_actor_params, next_z_rl, next_proprio, next_ref_chunk)
+            # shortcut: TD3 also clips the noisy action to the valid range; normalised actions span about -1..1
+            noise = jnp.clip(0.2 * jax.random.normal(rng, mu.shape, dtype=mu.dtype), -0.5, 0.5)
+            q1, q2 = target_critic.q_values(target_critic_params, next_z_rl, next_proprio, mu + noise)
+            bootstrap = (1.0 - done.astype(rewards.dtype)) * gamma ** rewards.shape[-1] * jnp.minimum(q1, q2)
+            return networks._discounted_chunk_rewards(rewards, gamma) + bootstrap
+
+        networks.build_td_target = smoothed_target
+    if args.variant == "ofn":
+        def ofn_apply(self, params, z_rl, proprio, action_chunk):
+            batch = z_rl.shape[0]
+            action_flat = action_chunk.reshape(batch, self.chunk_len * self.action_dim)
+            z_feat = networks._layer_norm(z_rl @ params["z_proj"]["w"] + params["z_proj"]["b"])
+            p_feat = jnp.tanh(networks._layer_norm(proprio @ params["proprio_proj"]["w"] + params["proprio_proj"]["b"]))
+            a_feat = jnp.tanh(networks._layer_norm(action_flat @ params["action_proj"]["w"] + params["action_proj"]["b"]))
+            hidden = jnp.concatenate([z_feat, p_feat, a_feat], axis=-1)
+            for layer in params["trunk"]["layers"][:-1]:
+                hidden = jax.nn.gelu(networks._layer_norm(hidden @ layer["w"] + layer["b"]))
+            hidden = hidden / (jnp.linalg.norm(hidden, axis=-1, keepdims=True) + 1e-6)
+            last = params["trunk"]["layers"][-1]
+            return (hidden @ last["w"] + last["b"]).squeeze(-1)
+
+        networks.QNetwork.apply = ofn_apply
     if args.variant == "bc10":
         rl = dataclasses.replace(rl, online_bc_weight=10.0)
     per_transition = 1 if args.variant == "utd1" else rl.grad_updates_per_cycle
