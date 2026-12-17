@@ -35,8 +35,9 @@ Settings: a JSON file named by $RLT_ENV_CONFIG (template: rlt_online_rl/configs/
   critical_start_jitter  6 values (rad, >= 0); required when start is "critical"
   seed          integer; required when start is "critical"
   lift_m        optional, critical start: after a success or a timeout the bridge closes on the cover at its release
-                pose, lifts it straight up by lift_m (m), and carries it to the next start; a timeout asks the
-                operator to keep the grip. null (default): manual reset after every episode
+                pose (joints at the first step the gripper opened past RELEASE_M; the end pose if it never opened),
+                lifts it straight up by lift_m (m), and carries it to the next start; a cover still held is lifted
+                without opening; a timeout asks the operator to keep the grip. null (default): manual reset
   cap, abort    7 per-joint limits on |actor - reference| (rad; gripper m). null until Step 0 sets them; while
                 null, a chunk from the actor is refused, so only the VLA may act
   eval_plan     optional JSONL file, one trial per line: {"trial", "reset_id", "condition": "rlt" or "base"};
@@ -66,6 +67,7 @@ from rlt_online_rl.replay import TransitionSource
 
 PROMPT = "insert the servo cover into the slot"
 ACTION_DIM = 7
+RELEASE_M = 0.030  # gripper width past which the cover counts as released (scripts/analysis/critical_phase_time.py)
 IMAGE_SIZE = 224
 SUCCESS_KEY, FAILURE_KEY, HANDOVER_KEY = "s", "f", "c"
 
@@ -125,7 +127,7 @@ class TrossenChunkEnv:
         if self._lift is not None and (self._start_mode != "critical" or not float(self._lift) > 0):
             raise ValueError("lift_m needs start 'critical' and a value above 0 (m), or null")
         self._after = None  # how the last critical episode ended, for the automated reset
-        self._release = None  # its joints 0-5 at the end (rad)
+        self._release = None  # joints 0-5 (rad) where the gripper first opened in this episode, else at its end
         if port is None:
             host, port_number = cfg["bridge"].rsplit(":", 1)
             port = WebsocketClientPolicy(host, int(port_number))
@@ -290,9 +292,14 @@ class TrossenChunkEnv:
         else:
             end = None
         done = end is not None
+        if critical and self._release is None and not aborted:
+            opened = np.where(states[:, ACTION_DIM - 1] > RELEASE_M)[0]
+            if len(opened):
+                self._release = states[opened[0], : ACTION_DIM - 1].astype(np.float64)
         if done and critical:
             self._after = end
-            self._release = np.asarray(end_obs["state"][:6], dtype=np.float64)
+            if self._release is None:
+                self._release = np.asarray(end_obs["state"][: ACTION_DIM - 1], dtype=np.float64)
         success = int(end == "success")
         video = {"video": self._call("video_stop")} if done and self._video_dir else {}
         if done and self._plans:

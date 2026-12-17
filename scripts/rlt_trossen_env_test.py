@@ -13,7 +13,7 @@ CAMERAS = ("cam_high", "cam_right_wrist")
 class FakeBridge:
     """Answers the bridge commands in memory; records every command and executed chunk."""
 
-    def __init__(self, keys=(), stall_after=None, regrasp_result=None):
+    def __init__(self, keys=(), stall_after=None, regrasp_result=None, exec_state=None):
         self.keys = list(keys)
         self.stall_after = stall_after
         self.calls = []
@@ -23,6 +23,7 @@ class FakeBridge:
         self.regrasps = []
         self.reset_obs = []
         self.regrasp_result = regrasp_result or {"held": True, "keep": True}
+        self.exec_state = np.ones(14, dtype=np.float32) if exec_state is None else np.asarray(exec_state, np.float32)
 
     def infer(self, obs):
         cmd = obs["cmd"]
@@ -53,7 +54,7 @@ class FakeBridge:
             n = len(actions) if self.stall_after is None else self.stall_after
             return {
                 "sent": actions[:n],
-                "states": np.ones((n, 14), dtype=np.float32),
+                "states": np.repeat(self.exec_state[None], n, axis=0),
                 "limit_clips": 0,
                 "cap_clamps": 0,
                 "stall": -1 if self.stall_after is None else 3,
@@ -231,10 +232,39 @@ def test_success_regrasps_lifts_and_carries_the_cover_without_a_manual_reset(tmp
     assert done and info["end"] == "success"
     env.reset()
     assert bridge.calls[-3:-1] == ["regrasp", "reset"]
-    np.testing.assert_allclose(bridge.regrasps[0]["pose"], [0, 1, 2, 3, 4, 5, POSE[6]])
+    # the fake executes with the gripper at 1.0 m, past RELEASE_M: release pose = joints of that first step
+    np.testing.assert_allclose(bridge.regrasps[0]["pose"], [1, 1, 1, 1, 1, 1, POSE[6]])
     assert bridge.regrasps[0]["lift_m"] == 0.03 and bridge.regrasps[0]["ask"] is False
     assert bridge.reset_obs[-1]["keep_grip"] is True
     assert bridge.calls.count("reset") == 2  # the first reset and the carry; no manual reset
+
+
+def test_release_pose_is_the_first_opening_not_the_end_pose(tmp_path):
+    state = np.full(14, 0.5, dtype=np.float32)
+    state[6] = 0.0265  # first chunk: the cover still held
+    bridge = FakeBridge(keys=["c", "s"], exec_state=state)
+    env = _auto_env(tmp_path, bridge)
+    env.reset()
+    _run(env, _plan(0.0))
+    bridge.exec_state = np.full(14, 0.3, dtype=np.float32)
+    bridge.exec_state[6] = 0.035  # second chunk: the gripper opens past 30 mm, the arm then rises (end pose differs)
+    _run(env, _plan(0.0))
+    env.reset()
+    np.testing.assert_allclose(bridge.regrasps[0]["pose"][:6], 0.3)
+
+
+def test_cover_never_released_uses_the_end_pose(tmp_path, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(env_mod.time, "monotonic", lambda: clock[0])
+    state = np.zeros(14, dtype=np.float32)
+    state[6] = 0.0265
+    bridge = FakeBridge(exec_state=state)
+    env = _auto_env(tmp_path, bridge, time_limit_s=5)
+    env.reset()
+    clock[0] = 105.0
+    _run(env, _plan(0.0))
+    env.reset()
+    np.testing.assert_allclose(bridge.regrasps[0]["pose"][:6], [0, 1, 2, 3, 4, 5])  # end observation (fake observe)
 
 
 def test_timeout_regrasps_and_asks_the_operator(tmp_path, monkeypatch):
