@@ -36,6 +36,7 @@ def test_yaml_roundtrip_uses_experiment_and_runtime_sections(tmp_path) -> None:
             z_dim=384,
             actor_hidden_dim=128,
             warmup_post_collect_updates=3000,
+            target_policy_smoothing=True,
             freeze_after_warmup=True,
         ),
         actor_service=ActorServiceConfig(port=9201, snapshot_path=str(tmp_path / "actor.pkl")),
@@ -59,6 +60,7 @@ def test_yaml_roundtrip_uses_experiment_and_runtime_sections(tmp_path) -> None:
     assert restored.rl.chunk_len == 12
     assert restored.rl.z_dim == 384
     assert restored.rl.warmup_post_collect_updates == 3000
+    assert restored.rl.target_policy_smoothing is True
     assert restored.rl.freeze_after_warmup is True
     assert restored.actor_service.port == 9201
     assert restored.role == "learner_service"
@@ -81,6 +83,7 @@ def test_partial_yaml_merges_with_defaults(tmp_path) -> None:
     assert restored.rl.chunk_len == 6
     assert restored.actor_service.port == 9301
     assert restored.rl.action_dim == 7
+    assert restored.rl.target_policy_smoothing is False
     assert restored.learner_service.sample_batch_size == 256
     assert restored.replay.sample_strategy == "uniform"
 

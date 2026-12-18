@@ -47,6 +47,8 @@ class RLTOnlineRLConfig:
     freeze_after_warmup: bool = False
     # The paper reports a high update-to-data ratio of 5.
     grad_updates_per_cycle: int = 5
+    # EXP-03 "smooth". Only the learner's target action changes. fixed_std still controls exploration.
+    target_policy_smoothing: bool = False
 
 
 @dataclasses.dataclass(frozen=True)

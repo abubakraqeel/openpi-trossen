@@ -235,15 +235,19 @@ def build_td_target(
     done: jax.Array,
     gamma: float,
     rng: jax.Array,
+    *,
+    target_policy_smoothing: bool = False,
 ) -> jax.Array:
-    next_action = target_actor.sample_action(
-        target_actor_params,
-        rng,
-        next_z_rl,
-        next_proprio,
-        next_ref_chunk,
-        deterministic=False,
-    )
+    if target_policy_smoothing:
+        # TD3 (Fujimoto et al., §5.3), as tested in EXP-03. Clip only the perturbation.
+        # The normalisation quantiles are not hard action bounds.
+        mu = target_actor.actor_mean(target_actor_params, next_z_rl, next_proprio, next_ref_chunk)
+        noise = jax.random.normal(rng, mu.shape, dtype=mu.dtype)
+        next_action = mu + jnp.clip(0.2 * noise, -0.5, 0.5)
+    else:
+        next_action = target_actor.sample_action(
+            target_actor_params, rng, next_z_rl, next_proprio, next_ref_chunk, deterministic=False
+        )
     next_q1, next_q2 = target_critic.q_values(target_critic_params, next_z_rl, next_proprio, next_action)
     bootstrap = (1.0 - done.astype(rewards.dtype)) * (gamma ** rewards.shape[-1]) * jnp.minimum(next_q1, next_q2)
     return _discounted_chunk_rewards(rewards, gamma) + bootstrap
@@ -291,6 +295,8 @@ def compute_critic_loss(
     next_ref_chunk: jax.Array,
     gamma: float,
     rng: jax.Array,
+    *,
+    target_policy_smoothing: bool = False,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     q1, q2 = critic.q_values(critic_params, z_rl, proprio, action_chunk)
     target_q = build_td_target(
@@ -305,6 +311,7 @@ def compute_critic_loss(
         done,
         gamma,
         rng,
+        target_policy_smoothing=target_policy_smoothing,
     )
     critic_loss = jnp.mean(jnp.square(q1 - target_q)) + jnp.mean(jnp.square(q2 - target_q))
     metrics = {

@@ -296,3 +296,26 @@ def test_delta_chunk_normalization_broadcasts_batched_state0(tmp_path) -> None:
         dtype=np.float32,
     )
     assert np.allclose(restored, chunk_abs, atol=1e-5)
+
+
+def test_td_smoothing_matches_study_without_changing_actor_sampling() -> None:
+    cfg = dataclasses.replace(_config(), fixed_std=0.002)
+    state, actor, critic = init_train_state(cfg, rng=jax.random.PRNGKey(3))
+    batch = {k: jax.numpy.asarray(v) for k, v in _batch(cfg, 64).items()}
+    batch["done"] = batch["done"].at[::2].set(True)
+    batch["rewards"] = jax.numpy.zeros_like(batch["rewards"]).at[::2, -1].set(1.0)
+    z, p, ref = batch["next_z_rl"], batch["next_proprio"], batch["next_ref_chunk"]
+    key, _ = jax.random.split(state.rng)
+    mu = actor.actor_mean(state.target_actor_params, z, p, ref)
+    noise = jax.random.normal(key, mu.shape, dtype=mu.dtype)
+    assert np.max(np.abs(noise)) > 2.5
+    for enabled in (False, True):
+        rl = dataclasses.replace(cfg, target_policy_smoothing=enabled)
+        _, metrics = train_step(state, batch, actor=actor, critic=critic, rl_config=rl)
+        delta = jax.numpy.clip(0.2 * noise, -0.5, 0.5) if enabled else cfg.fixed_std * noise
+        q1, q2 = critic.q_values(state.target_critic_params, z, p, mu + delta)
+        y = np.where(batch["done"], cfg.gamma ** (cfg.chunk_len - 1), cfg.gamma**cfg.chunk_len * np.minimum(q1, q2))
+        np.testing.assert_allclose(metrics["target_q_mean"], y.mean(), atol=1e-6)
+        _, deployed_actor, _ = init_train_state(rl, rng=jax.random.PRNGKey(3))
+        sampled = deployed_actor.sample_action(state.actor_params, key, z, p, ref)
+        np.testing.assert_allclose(sampled, mu + 0.002 * noise, atol=1e-6)

@@ -155,17 +155,8 @@ def main(argv=None):
     if args.variant in ("clip", "clip_time", "clip_peb"):
         unclipped = networks.build_td_target
         networks.build_td_target = lambda *a, **k: jnp.clip(unclipped(*a, **k), 0.0, 1.0)
-    if args.variant == "smooth":
-        def smoothed_target(target_actor, target_actor_params, target_critic, target_critic_params, next_z_rl,
-                            next_proprio, next_ref_chunk, rewards, done, gamma, rng):
-            mu, _ = target_actor.actor_dist(target_actor_params, next_z_rl, next_proprio, next_ref_chunk)
-            # shortcut: TD3 also clips the noisy action to the valid range; normalised actions span about -1..1
-            noise = jnp.clip(0.2 * jax.random.normal(rng, mu.shape, dtype=mu.dtype), -0.5, 0.5)
-            q1, q2 = target_critic.q_values(target_critic_params, next_z_rl, next_proprio, mu + noise)
-            bootstrap = (1.0 - done.astype(rewards.dtype)) * gamma ** rewards.shape[-1] * jnp.minimum(q1, q2)
-            return networks._discounted_chunk_rewards(rewards, gamma) + bootstrap
-
-        networks.build_td_target = smoothed_target
+    # Keep the named ablations isolated even when the supplied deployment config enables smoothing.
+    rl = dataclasses.replace(rl, target_policy_smoothing=args.variant == "smooth")
     if args.variant == "ofn":
         def ofn_apply(self, params, z_rl, proprio, action_chunk):
             batch = z_rl.shape[0]

@@ -155,6 +155,7 @@ def update_critic(
             batch["next_ref_chunk"],
             rl_config.gamma,
             critic_rng,
+            target_policy_smoothing=rl_config.target_policy_smoothing,
         )
 
     (critic_loss, metrics), grads = jax.value_and_grad(loss_fn, has_aux=True)(state.critic_params)
