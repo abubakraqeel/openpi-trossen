@@ -27,6 +27,14 @@ Per chunk:
   5. the episode ends on the operator's s (success, reward 1) or f, on a stall, or at the time limit (failure);
      s or f before c ends it with nothing stored.
 
+Human takeover (bridge started with --takeover; the bridge's metadata says `takeover`): the operator takes over with
+the right leader (space in the bridge terminal) and hands back the same way. Steps the operator drove are stored as
+source HUMAN with human_controlled set; a chunk with both is MIXED (rlt_online_rl uses the executed action as the BC
+target for those steps). While a takeover runs at the chunk start, the actor chunk is not executed, so the cap and the
+abort limit are not applied to it. A leader fault during a takeover ends the episode as a failure ("leader fault").
+At every episode end the env sends `hold`, which ends a takeover still running. The time limit keeps counting during
+a takeover. Do not use takeover in evaluation runs (eval_plan): it would change the condition under test.
+
 Settings: a JSON file named by $RLT_ENV_CONFIG (template: rlt_online_rl/configs/tasks/exp03/env.json):
   bridge        "host:port" of the bridge
   time_limit_s  time limit L of the critical phase, counted from the handover key c (critical start: from the reset)
@@ -132,6 +140,9 @@ class TrossenChunkEnv:
             host, port_number = cfg["bridge"].rsplit(":", 1)
             port = WebsocketClientPolicy(host, int(port_number))
         self._port = port
+        metadata = port.get_server_metadata() if hasattr(port, "get_server_metadata") else {}
+        self._takeover = bool(metadata.get("takeover", False))
+        self._human = False  # a takeover ran when the last observation was taken
         self._episode = -1
         if self._chunk_log and pathlib.Path(self._chunk_log).exists():
             # a resumed run continues the numbering (video and plan names, eval_plan position).
@@ -172,6 +183,7 @@ class TrossenChunkEnv:
             )
             for cam, img in result["images"].items()
         }
+        self._human = bool(result.get("human", False))
         return self._observation(result["state"], images)
 
     def _auto_reset(self, note: str, pose: np.ndarray, video: dict) -> dict | None:
@@ -251,7 +263,8 @@ class TrossenChunkEnv:
             actions, source = refs, int(TransitionSource.BASE)
 
         clipped_values, aborted = 0, False
-        if source != int(TransitionSource.BASE):
+        human_start = self._human  # the bridge ignores the chunk's actions while a takeover runs
+        if source != int(TransitionSource.BASE) and not human_start:
             if self._cap is None:
                 raise RuntimeError("the actor proposed a chunk, but cap and abort are not set in the env config")
             actions, clipped_values, aborted = limit_chunk(actions, refs, self._cap, self._abort)
@@ -261,6 +274,7 @@ class TrossenChunkEnv:
             sent = actions
             states = np.repeat(start_obs["state"][None], n, axis=0)
             result = {"limit_clips": 0, "cap_clamps": 0, "stall": -1}
+            human = np.zeros(n, dtype=bool)
             end_obs = start_obs
         else:
             result = self._call("execute", actions=actions, hz=float(control_hz))
@@ -268,7 +282,9 @@ class TrossenChunkEnv:
             states = np.asarray(result["states"], dtype=np.float32)
             if len(sent) == 0:
                 raise RuntimeError("bridge executed no step")
+            human = np.asarray(result.get("human", np.zeros(len(sent))), dtype=bool)
             if len(sent) < n:
+                human = np.concatenate([human, np.repeat(human[-1:], n - len(human))])
                 # shortcut: a stall stops the chunk early; padding with the last goal and state keeps one full
                 # replay window. The stall ends the episode, so no later step depends on it.
                 sent = np.concatenate([sent, np.repeat(sent[-1:], n - len(sent), axis=0)])
@@ -277,6 +293,7 @@ class TrossenChunkEnv:
         key = self._call("label")["key"]
 
         stalled = int(result["stall"]) >= 0
+        leader_fault = result.get("leader_fault")
         timed_out = critical and time.monotonic() - self._start >= self._time_limit
         if not critical and key == HANDOVER_KEY:  # never reached with the critical start
             self._critical = True
@@ -285,6 +302,8 @@ class TrossenChunkEnv:
             end = "abort"
         elif key in (SUCCESS_KEY, FAILURE_KEY):
             end = ("success" if key == SUCCESS_KEY else "failure") if critical else "ended before handover"
+        elif leader_fault:
+            end = "leader fault"
         elif stalled:
             end = "stall"
         elif timed_out:
@@ -301,6 +320,8 @@ class TrossenChunkEnv:
             if self._release is None:
                 self._release = np.asarray(end_obs["state"][: ACTION_DIM - 1], dtype=np.float64)
         success = int(end == "success")
+        if done and self._takeover:
+            self._call("hold")  # ends a takeover still running; the follower holds where the leader stopped
         video = {"video": self._call("video_stop")} if done and self._video_dir else {}
         if done and self._plans:
             path = pathlib.Path(self._plan_dir) / f"{self._name}.npz"
@@ -313,6 +334,11 @@ class TrossenChunkEnv:
         observations = [start_obs, *(self._observation(states[k], start_obs["images"]) for k in range(n - 1)), end_obs]
         rewards = [0.0] * n
         rewards[-1] = float(success)
+        step_sources = np.where(human, int(TransitionSource.HUMAN), source)
+        if human.all():
+            source = int(TransitionSource.HUMAN)
+        elif human.any():
+            source = int(TransitionSource.MIXED)
         step_trace = [
             {
                 "observation": observations[k],
@@ -320,9 +346,9 @@ class TrossenChunkEnv:
                 "ref_action": refs[k],
                 "reward": rewards[k],
                 "next_observation": observations[k + 1],
-                "human_controlled": False,
-                "source": source,
-                "actor_param_version": int(plan.actor_param_version),
+                "human_controlled": bool(human[k]),
+                "source": int(step_sources[k]),
+                "actor_param_version": -1 if human[k] else int(plan.actor_param_version),
                 "done": done and k == n - 1,
             }
             for k in range(n)
@@ -340,6 +366,7 @@ class TrossenChunkEnv:
                 "limit_clips": int(result["limit_clips"]),
                 "cap_clamps": int(result["cap_clamps"]),
                 "stall_joint": int(result["stall"]),
+                **({"human_steps": int(human.sum()), "leader_fault": leader_fault} if self._takeover else {}),
                 "key": key,
                 "end": end,
                 **video,
@@ -354,7 +381,7 @@ class TrossenChunkEnv:
             {
                 "success": success,
                 "end": end,
-                "intervention_flag": False,
+                "intervention_flag": bool(human.any()),
                 "drop_transition": not critical,
                 "source": source,
                 "step_trace": step_trace,
